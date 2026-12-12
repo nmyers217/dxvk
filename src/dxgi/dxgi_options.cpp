@@ -212,6 +212,29 @@ namespace dxvk {
     this->maxDeviceMemory = VkDeviceSize(config.getOption<int32_t>("dxgi.maxDeviceMemory", 0)) << 20;
     this->maxSharedMemory = VkDeviceSize(config.getOption<int32_t>("dxgi.maxSharedMemory", 0)) << 20;
 
+    // Dynamic WDDM-style VRAM budget margin (percentage of live VK_EXT_memory_budget).
+    // Overridable via dxgi.memoryBudgetRatio or DXGI_MEMORY_BUDGET_RATIO (100 disables).
+    int32_t defaultRatio = 80;
+    std::string ratioEnv = env::getEnvVar("DXGI_MEMORY_BUDGET_RATIO");
+    if (!ratioEnv.empty()) {
+      int32_t parsed = std::atoi(ratioEnv.c_str());
+      if (parsed >= 20 && parsed <= 100)
+        defaultRatio = parsed;
+    }
+    this->memoryBudgetRatio = config.getOption<int32_t>("dxgi.memoryBudgetRatio", defaultRatio);
+    if (this->memoryBudgetRatio < 20 || this->memoryBudgetRatio > 100)
+      this->memoryBudgetRatio = defaultRatio;
+
+    int32_t defaultReserve = 0;
+    std::string reserveEnv = env::getEnvVar("DXGI_MEMORY_BUDGET_RESERVE");
+    if (!reserveEnv.empty()) {
+      int32_t parsed = std::atoi(reserveEnv.c_str());
+      if (parsed > 0)
+        defaultReserve = parsed;
+    }
+    this->memoryBudgetReserve = VkDeviceSize(std::max<int32_t>(0, config.getOption<int32_t>("dxgi.memoryBudgetReserve", defaultReserve))) << 20;
+    this->maxDeviceBudget     = VkDeviceSize(std::max<int32_t>(0, config.getOption<int32_t>("dxgi.maxDeviceBudget", 0))) << 20;
+
     this->maxFrameRate     = config.getOption<int32_t>("dxvk.maxFrameRate",
                              config.getOption<int32_t>("dxgi.maxFrameRate", 0));
     this->syncInterval     = config.getOption<int32_t>("dxgi.syncInterval", -1);

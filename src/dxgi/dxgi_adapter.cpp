@@ -280,6 +280,39 @@ namespace dxvk {
   }
 
 
+  UINT64 DxgiAdapter::ComputeEffectiveBudget(
+          DXGI_MEMORY_SEGMENT_GROUP     MemorySegmentGroup,
+          UINT64                        RawBudget) const {
+    if (RawBudget == 0)
+      return 0;
+
+    if (MemorySegmentGroup != DXGI_MEMORY_SEGMENT_GROUP_LOCAL
+     || m_adapter->isUnifiedMemoryArchitecture())
+      return RawBudget;
+
+    const DxgiOptions* options = m_factory->GetOptions();
+    UINT64 budget = RawBudget;
+
+    if (options->memoryBudgetRatio > 0 && options->memoryBudgetRatio < 100)
+      budget = (budget * UINT64(options->memoryBudgetRatio)) / 100ull;
+
+    if (options->memoryBudgetReserve > 0) {
+      budget = (budget > options->memoryBudgetReserve)
+        ? (budget - options->memoryBudgetReserve)
+        : 0ull;
+    }
+
+    if (options->maxDeviceBudget > 0 && options->maxDeviceBudget < budget)
+      budget = options->maxDeviceBudget;
+
+    UINT64 floorBytes = std::min<UINT64>(RawBudget, 256ull << 20);
+    if (budget < floorBytes)
+      budget = floorBytes;
+
+    return std::min<UINT64>(budget, RawBudget);
+  }
+
+
   HRESULT STDMETHODCALLTYPE DxgiAdapter::QueryVideoMemoryInfo(
           UINT                          NodeIndex,
           DXGI_MEMORY_SEGMENT_GROUP     MemorySegmentGroup,
@@ -302,6 +335,7 @@ namespace dxvk {
     if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL || m_adapter->isUnifiedMemoryArchitecture())
       heapFlags |= VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
+    UINT64 rawBudget = 0;
     pVideoMemoryInfo->Budget = 0;
     pVideoMemoryInfo->CurrentUsage = 0;
     pVideoMemoryInfo->AvailableForReservation = 0;
@@ -310,9 +344,21 @@ namespace dxvk {
       if ((memInfo.heaps[i].heapFlags & heapFlagMask) != heapFlags)
         continue;
       
-      pVideoMemoryInfo->Budget += memInfo.heaps[i].memoryBudget;
+      rawBudget += memInfo.heaps[i].memoryBudget;
       pVideoMemoryInfo->CurrentUsage += memInfo.heaps[i].memoryAllocated;
       pVideoMemoryInfo->AvailableForReservation += memInfo.heaps[i].heapSize / 2;
+    }
+
+    pVideoMemoryInfo->Budget = ComputeEffectiveBudget(MemorySegmentGroup, rawBudget);
+
+    if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL
+     && !m_loggedBudget.exchange(true)) {
+      const DxgiOptions* options = m_factory->GetOptions();
+      Logger::info(str::format(
+        "DXGI: WDDM dynamic VRAM budget active: ",
+        (pVideoMemoryInfo->Budget >> 20), " MiB (raw ",
+        (rawBudget >> 20), " MiB, ratio ", options->memoryBudgetRatio,
+        "%, reserve ", (options->memoryBudgetReserve >> 20), " MiB)"));
     }
 
     // We don't implement reservation, but the observable
@@ -525,8 +571,26 @@ namespace dxvk {
   void DxgiAdapter::runEventThread() {
     env::setThreadName(str::format("dxvk-adapter-", m_index));
 
+    auto sampleBudgets = [this](UINT64& localBudget, UINT64& nonLocalBudget, bool& nearLimit) {
+      DxvkAdapterMemoryInfo info = m_adapter->getMemoryHeapInfo();
+      UINT64 rawLocal = 0, rawNonLocal = 0, localUsage = 0;
+      for (uint32_t i = 0; i < info.heapCount; i++) {
+        if (info.heaps[i].heapFlags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+          rawLocal += info.heaps[i].memoryBudget;
+          localUsage += info.heaps[i].memoryAllocated;
+        } else {
+          rawNonLocal += info.heaps[i].memoryBudget;
+        }
+      }
+      localBudget = ComputeEffectiveBudget(DXGI_MEMORY_SEGMENT_GROUP_LOCAL, rawLocal);
+      nonLocalBudget = ComputeEffectiveBudget(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, rawNonLocal);
+      nearLimit = (localBudget > 0) && (localUsage * 100ull >= localBudget * 95ull);
+    };
+
     std::unique_lock<dxvk::mutex> lock(m_mutex);
-    DxvkAdapterMemoryInfo memoryInfoOld = m_adapter->getMemoryHeapInfo();
+    UINT64 oldLocal = 0, oldNonLocal = 0;
+    bool oldNearLimit = false;
+    sampleBudgets(oldLocal, oldNonLocal, oldNearLimit);
 
     while (true) {
       m_cond.wait_for(lock, std::chrono::milliseconds(1500),
@@ -535,16 +599,19 @@ namespace dxvk {
       if (m_eventCookie == ~0u)
         return;
 
-      auto memoryInfoNew = m_adapter->getMemoryHeapInfo();
-      bool budgetChanged = false;
+      UINT64 newLocal = 0, newNonLocal = 0;
+      bool newNearLimit = false;
+      sampleBudgets(newLocal, newNonLocal, newNearLimit);
 
-      for (uint32_t i = 0; i < memoryInfoNew.heapCount; i++) {
-        budgetChanged |= memoryInfoNew.heaps[i].memoryBudget
-                      != memoryInfoOld.heaps[i].memoryBudget;
-      }
+      // Quantize budget change notifications to 16 MiB and also notify when crossing 95% of effective budget.
+      bool budgetChanged = ((newLocal >> 24) != (oldLocal >> 24))
+                        || ((newNonLocal >> 24) != (oldNonLocal >> 24))
+                        || (newNearLimit && !oldNearLimit);
 
       if (budgetChanged) {
-        memoryInfoOld = memoryInfoNew;
+        oldLocal = newLocal;
+        oldNonLocal = newNonLocal;
+        oldNearLimit = newNearLimit;
 
         for (const auto& pair : m_eventMap)
           SetEvent(pair.second);

@@ -128,6 +128,12 @@ namespace dxvk {
 
     DXGI_ADAPTER_DESC3 GetAdapterDesc() const;
 
+    UINT64 ComputeEffectiveBudget(
+            DXGI_MEMORY_SEGMENT_GROUP     MemorySegmentGroup,
+            UINT64                        RawBudget) const;
+
+    mutable std::atomic<bool>         m_loggedBudget = { false };
+
     void runEventThread();
 
   };

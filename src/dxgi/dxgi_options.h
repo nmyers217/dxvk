@@ -41,6 +41,12 @@ namespace dxvk {
     VkDeviceSize maxDeviceMemory;
     VkDeviceSize maxSharedMemory;
 
+    /// Dynamic WDDM-style budget scaling (percentage of live VK_EXT_memory_budget,
+    /// default 80 on discrete GPUs, 100 disables) and optional reserve / ceiling (MiB).
+    int32_t      memoryBudgetRatio;
+    VkDeviceSize memoryBudgetReserve;
+    VkDeviceSize maxDeviceBudget;
+
     /// Reports Nvidia GPUs running on the proprietary driver as a different
     /// vendor (usually AMD). Proton will generally disable this option.
     bool hideNvidiaGpu;
